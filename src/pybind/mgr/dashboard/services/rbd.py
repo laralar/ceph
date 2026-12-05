@@ -3,6 +3,9 @@
 import errno
 import logging
 import math
+import struct
+import threading
+import time
 from enum import IntEnum
 
 import cherrypy
@@ -278,6 +281,173 @@ class RbdConfiguration(object):
                     self.remove(option_name)
 
 
+# ---- RBD disk usage from the object maps -------------------------------------------------------
+#
+# The stock code reports "Usage" by calling image.diff_iterate() with a *Python* callback for
+# every allocated object of every image on the page: 5-9 million callbacks (40-70 s, and hours
+# while another thread keeps the GIL busy) for one 30-40 TiB volume. The numbers it adds up are
+# already in the image's object maps, so this reads those maps (one rados call each, a few
+# big-int operations) and folds them exactly like librbd's object_map::DiffRequest does for
+# diff_iterate(whole_object=True), then sums bytes the way the callback did.
+#
+# What it cannot reproduce exactly it leaves out: the usage keys stay unset and the table shows
+# "-". That is: a clone (the walk also counts the parent's data), striping v2, an object map
+# flagged invalid (librbd would then list_snaps every object on the OSDs), a resize between
+# snapshots, too many or too large maps, an exhausted time budget. It never falls back to the
+# walk.
+RBD_USAGE_MAX_MAP_BYTES = 8 * 1024 * 1024       # one map: 8 MiB = 32 M objects = 128 TiB
+RBD_USAGE_MAX_TOTAL_BYTES = 32 * 1024 * 1024    # all the maps of one image together
+RBD_USAGE_MAX_SNAPSHOTS = 16
+RBD_USAGE_TIME_BUDGET = 5.0                     # seconds per image
+RBD_USAGE_MAX_CONCURRENT = 4                    # images computed at the same time per process
+_RBD_USAGE_SLOTS = threading.BoundedSemaphore(RBD_USAGE_MAX_CONCURRENT)
+_RBD_USAGE_REPORTED = {}                        # (image spec, reason) already logged
+
+
+class _UsageUnavailable(Exception):
+    pass
+
+
+def _omap_oid(image_id, snap_id=None):
+    # librbd ObjectMap<>::object_map_name()
+    return 'rbd_object_map.' + image_id + ('' if snap_id is None else '.%016x' % snap_id)
+
+
+def _omap_mask(nobj):
+    """Bit 0 of each of the first `nobj` 2-bit fields (object 0 is the top two bits of byte 0)."""
+    mask = bytearray(b'\x55' * ((nobj + 3) // 4))
+    if nobj % 4:
+        mask[-1] &= (0xFF << (8 - 2 * (nobj % 4))) & 0xFF
+    return int.from_bytes(mask, 'big')
+
+
+def _omap_planes(ioctx, oid, nobj, mask):
+    """cls rbd object_map_load -> (lo, hi): bit 0 and bit 1 of every object's state as big ints
+    on the bit positions of `mask`. States: 0 nonexistent, 1 exists, 2 pending, 3 exists-clean."""
+    nbytes = (nobj + 3) // 4
+    # reply: u32 14 | u8 1 | u8 1 | u32 8 | u64 nobjects | data | u32 footer length (0)
+    # = 22 bytes + data
+    _, raw = ioctx.execute(oid, 'rbd', 'object_map_load', b'', length=22 + nbytes + 64)
+    hdr_len, version, compat, size_len, size = struct.unpack_from('<IBBIQ', raw, 0)
+    if ((hdr_len, version, compat, size_len) != (14, 1, 1, 8) or size != nobj
+            or len(raw) < 18 + nbytes):
+        raise _UsageUnavailable('unexpected layout of %s' % oid)
+    bits = int.from_bytes(raw[18:18 + nbytes], 'big')
+    return bits & mask, (bits >> 1) & mask
+
+
+def _omap_fold(maps, mask):
+    """librbd object_map::DiffRequest::process_object_map() for diff_iterate, bit-sliced. `maps`
+    are the planes of the start snapshot, of every snapshot in between (any namespace) and of the
+    end version, in that order. Returns the mask of the objects diff_iterate reports with
+    exists=true. Diff state per object is (d1, d0): 00 hole, 01 data, 10 hole-updated, 11
+    data-updated; the start snapshot's pending objects start as data-updated."""
+    lo, hi = maps[0]
+    d0, d1 = lo | hi, hi & (lo ^ mask)
+    for i in range(1, len(maps)):
+        lo, hi = maps[i]
+        end = mask if i == len(maps) - 1 else 0
+        live = lo | hi              # not nonexistent
+        clean = lo & hi             # exists-clean
+        d0, d1 = (live & (end | d0 | d1),
+                  d1 | ((d1 ^ mask) & ((d0 & (clean ^ mask)) | ((d0 ^ mask) & live & end))))
+    return d0 & d1
+
+
+def _omap_bytes(objects, nobj, obj_size, size):
+    """What the stock callback adds up: whole objects, the last one cut at the end of the image."""
+    used = objects.bit_count() * obj_size
+    if size % obj_size and nobj and (objects >> (6 - 2 * ((nobj - 1) % 4))) & 1:
+        used -= obj_size - size % obj_size
+    return used
+
+
+def _object_map_usage(ioctx, img, stat):
+    """(total, HEAD, {user snapshot id: bytes}) as RbdService._rbd_disk_usage() computes them, or
+    raises _UsageUnavailable."""
+    size, obj_size = stat['size'], stat['obj_size']
+    if stat['parent'] is not None:
+        raise _UsageUnavailable('clone: the walk also counts the parent data')
+    if stat['stripe_count'] != 1 or stat['stripe_unit'] != obj_size:
+        raise _UsageUnavailable('striping v2')
+    nobj = (size + obj_size - 1) // obj_size
+    map_bytes = 22 + (nobj + 3) // 4
+    if map_bytes > RBD_USAGE_MAX_MAP_BYTES:
+        raise _UsageUnavailable('object map of %d bytes' % map_bytes)
+    mask = _omap_mask(nobj)
+    deadline = time.monotonic() + RBD_USAGE_TIME_BUDGET
+
+    def planes(snap_id, required=True):
+        if time.monotonic() > deadline:
+            raise _UsageUnavailable('time budget of %.0f s used up' % RBD_USAGE_TIME_BUDGET)
+        try:
+            if snap_id is None:
+                img.set_snap(None)
+            else:
+                img.set_snap_by_id(snap_id)
+        except rbd.ImageNotFound:
+            if required:
+                raise _UsageUnavailable('snapshot %s vanished' % snap_id)
+            return None
+        if img.flags() & (rbd.RBD_FLAG_OBJECT_MAP_INVALID | rbd.RBD_FLAG_FAST_DIFF_INVALID):
+            raise _UsageUnavailable('object map flagged invalid')
+        oid = _omap_oid(stat['id'], snap_id)
+        try:
+            return _omap_planes(ioctx, oid, nobj, mask)
+        except rados.ObjectNotFound:
+            if required:
+                raise _UsageUnavailable('%s is missing' % oid)
+            return None             # librbd ignores a missing intermediate map as well
+
+    user = sorted((s for s in stat['snapshots']
+                   if s['namespace'] == rbd.RBD_SNAP_NAMESPACE_TYPE_USER),
+                  key=lambda s: s['id'])
+    if not user:
+        # no user snapshot: the walk starts at the beginning of time, only the HEAD map counts
+        lo, hi = planes(None)
+        head = _omap_bytes(lo | hi, nobj, obj_size, size)
+        return head, head, {}
+
+    # librbd folds every snapshot between two diffed versions, whatever its namespace
+    # (trash included)
+    snaps = sorted(img.list_snaps(), key=lambda s: s['id'])
+    if len(snaps) > RBD_USAGE_MAX_SNAPSHOTS or any(s['size'] != size for s in snaps):
+        raise _UsageUnavailable('%d snapshots, or the image was resized' % len(snaps))
+    if (len(snaps) + 1) * map_bytes > RBD_USAGE_MAX_TOTAL_BYTES:
+        raise _UsageUnavailable('the object maps of %d snapshots are too large' % len(snaps))
+    per_snap = {}
+    head = 0
+    prev, prev_id = None, 0
+    for cur_id in [s['id'] for s in user] + [None]:         # None: HEAD
+        cur = planes(cur_id)
+        if prev is None:
+            objects = cur[0] | cur[1]       # from the beginning of time only the end counts
+        else:
+            between = [planes(s['id'], False) for s in snaps
+                       if prev_id < s['id'] and (cur_id is None or s['id'] < cur_id)]
+            objects = _omap_fold([prev] + [m for m in between if m] + [cur], mask)
+        used = _omap_bytes(objects, nobj, obj_size, size)
+        if cur_id is None:
+            head = used
+        else:
+            per_snap[cur_id] = used
+        prev, prev_id = cur, cur_id
+    return head + sum(per_snap.values()), head, per_snap
+
+
+def _rbd_usage_report(stat, exc):
+    reason = (str(exc) if isinstance(exc, _UsageUnavailable)
+              else '%s: %s' % (type(exc).__name__, exc))
+    spec = get_image_spec(stat['pool_name'], stat['namespace'], stat['name'])
+    if (spec, reason) in _RBD_USAGE_REPORTED:
+        return
+    if len(_RBD_USAGE_REPORTED) >= 1024:
+        _RBD_USAGE_REPORTED.clear()
+    _RBD_USAGE_REPORTED[(spec, reason)] = True
+    log = logger.info if isinstance(exc, _UsageUnavailable) else logger.warning
+    log('RBD usage of %s not shown: %s', spec, reason)
+
+
 class RbdService(object):
     _rbd_inst = rbd.RBD()
     # set of image features that can be enable on existing images
@@ -313,6 +483,30 @@ class RbdService(object):
             prev_snap = name
 
         return total_used_size, snap_map
+
+    @classmethod
+    def _rbd_usage(cls, ioctx, img, stat):
+        """Sets total_disk_usage, disk_usage (HEAD) and the user snapshots' disk_usage from the
+        object maps, or leaves them unset (the table shows "-") when that cannot be done exactly.
+        Never walks the image."""
+        try:
+            if not _RBD_USAGE_SLOTS.acquire(timeout=RBD_USAGE_TIME_BUDGET):
+                raise _UsageUnavailable(
+                    '%d usage computations already running' % RBD_USAGE_MAX_CONCURRENT)
+            try:
+                total, head, per_snap = _object_map_usage(ioctx, img, stat)
+            finally:
+                _RBD_USAGE_SLOTS.release()
+        except Exception as e:  # pylint: disable=broad-except
+            _rbd_usage_report(stat, e)
+        else:
+            stat['total_disk_usage'] = total
+            stat['disk_usage'] = head
+            for snap in stat['snapshots']:
+                if snap['id'] in per_snap:
+                    snap['disk_usage'] = per_snap[snap['id']]
+        finally:
+            img.set_snap(None)      # like the walk, leave the image at HEAD
 
     @classmethod
     def _rbd_image(cls, ioctx, pool_name, namespace, image_name,  # pylint: disable=R0912
@@ -430,21 +624,7 @@ class RbdService(object):
 
             # disk usage
             if not omit_usage and 'fast-diff' in stat['features_name']:
-                snaps = [(s['id'], s['size'], s['name'])
-                         for s in stat['snapshots']]
-                snaps.sort(key=lambda s: s[0])
-                snaps += [(snaps[-1][0] + 1 if snaps else 0, stat['size'], None)]
-                total_prov_bytes, snaps_prov_bytes = cls._rbd_disk_usage(
-                    img, snaps, True)
-                stat['total_disk_usage'] = total_prov_bytes
-                for snap, prov_bytes in snaps_prov_bytes.items():
-                    if snap is None:
-                        stat['disk_usage'] = prov_bytes
-                        continue
-                    for ss in stat['snapshots']:
-                        if ss['name'] == snap:
-                            ss['disk_usage'] = prov_bytes
-                            break
+                cls._rbd_usage(ioctx, img, stat)
             else:
                 stat['total_disk_usage'] = None
                 stat['disk_usage'] = None
